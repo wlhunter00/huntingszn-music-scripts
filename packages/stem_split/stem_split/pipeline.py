@@ -1,4 +1,4 @@
-﻿"""Stem-splitting pipeline.
+"""Stem-splitting pipeline.
 
 Per song, produces 24-bit WAV stems in the existing folder layout
 ``stem-output/htdemucs_ft/<song_base>/``:
@@ -165,23 +165,28 @@ class StemSplitOptions:
     vocal_models: tuple[str, ...] | None = None
 
 
-def _separator_cmd() -> list[str]:
+def _separator_cmd(*, for_demucs: bool = False) -> list[str]:
     """Return argv prefix for the platform audio-separator CLI.
 
     Invoke via ``sys.executable`` instead of the console-script shim. uv's
     Windows trampolines can fail with "failed to canonicalize script path"
     when spawned from ``subprocess``.
+
+    On macOS, ``for_demucs=True`` uses PyTorch ``audio-separator`` instead of
+    ``mlx-audio-separator``. MLX demucs produces drums/bass/other stems ~30 dB
+    too quiet on some Apple Silicon configurations; PyTorch levels are correct.
+    MLX is kept for the vocal ensemble and cleanup passes where it works well.
     """
     import importlib.metadata as metadata
 
-    name = "mlx-audio-separator" if platform.system() == "Darwin" else "audio-separator"
+    if platform.system() == "Darwin":
+        name = "audio-separator" if for_demucs else "mlx-audio-separator"
+    else:
+        name = "audio-separator"
     for ep in metadata.entry_points(group="console_scripts"):
         if ep.name == name:
             module, _, func = ep.value.partition(":")
-            launcher = (
-                f"import sys; sys.argv[0]={name!r}; "
-                f"from {module} import {func}; {func}()"
-            )
+            launcher = f"import sys; sys.argv[0]={name!r}; from {module} import {func}; {func}()"
             return [sys.executable, "-c", launcher]
     return [name]
 
@@ -362,9 +367,7 @@ def clean_partial_state(song_stems_dir: Path, title: str) -> None:
             f.unlink()
 
 
-def _convert_separator_output_to_24bit(
-    separator_dir: Path, stem_tokens, target_path: Path
-) -> None:
+def _convert_separator_output_to_24bit(separator_dir: Path, stem_tokens, target_path: Path) -> None:
     """Locate an audio-separator output matching any ``_(<token>)_`` in
     ``stem_tokens`` (case-insensitive) under ``separator_dir``, read it, write
     24-bit PCM_24 WAV at ``target_path``, then delete the source. Raises
@@ -692,9 +695,11 @@ def run_htdemucs(input_path: str, song_stems_dir: Path, title: str) -> None:
     """Run Demucs htdemucs_ft on the original mix; produce 24-bit drums/bass/other.
 
     Discards Demucs's vocals output (the Roformer ensemble's vocals are kept).
+    On macOS, uses PyTorch audio-separator instead of MLX to avoid ~30 dB level
+    drop on drums/bass/other stems that affects some Apple Silicon setups.
     """
     song_stems_dir = Path(song_stems_dir)
-    cmd_tool = _separator_cmd()
+    cmd_tool = _separator_cmd(for_demucs=True)
 
     with _separator_export_dir(song_stems_dir) as sep_dir:
         print("  [stems] htdemucs_ft pass on original mix...")
@@ -716,9 +721,7 @@ def run_htdemucs(input_path: str, song_stems_dir: Path, title: str) -> None:
         _convert_separator_output_to_24bit(
             sep_dir, ("Drums",), song_stems_dir / f"{title}_drums.wav"
         )
-        _convert_separator_output_to_24bit(
-            sep_dir, ("Bass",), song_stems_dir / f"{title}_bass.wav"
-        )
+        _convert_separator_output_to_24bit(sep_dir, ("Bass",), song_stems_dir / f"{title}_bass.wav")
         _convert_separator_output_to_24bit(
             sep_dir, ("Other",), song_stems_dir / f"{title}_other.wav"
         )
