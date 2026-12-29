@@ -75,7 +75,10 @@ class FakeSeparator:
 def fake_separator(monkeypatch: pytest.MonkeyPatch) -> FakeSeparator:
     fake = FakeSeparator()
     monkeypatch.setattr("stem_split.pipeline._run_separator", fake)
-    monkeypatch.setattr("stem_split.pipeline._separator_cmd", lambda: ["audio-separator"])
+    monkeypatch.setattr(
+        "stem_split.pipeline._separator_cmd",
+        lambda *, for_demucs=False: ["audio-separator"],
+    )
     return fake
 
 
@@ -173,7 +176,10 @@ class TestProcessAudioFolder:
     ) -> None:
         fake = FakeSeparator(fail_models={DEREVERB_MODELS[0], DENOISE_MODELS[0]})
         monkeypatch.setattr("stem_split.pipeline._run_separator", fake)
-        monkeypatch.setattr("stem_split.pipeline._separator_cmd", lambda: ["audio-separator"])
+        monkeypatch.setattr(
+            "stem_split.pipeline._separator_cmd",
+            lambda *, for_demucs=False: ["audio-separator"],
+        )
         inp, out, _ = _prepare_job(tmp_path)
         process_audio_folder(str(inp), str(out), options=StemSplitOptions(dry_vocals=True))
         models = [m for _, m in fake.calls]
@@ -218,7 +224,10 @@ class TestProcessAudioFolder:
             raise RuntimeError("separator exploded")
 
         monkeypatch.setattr("stem_split.pipeline._run_separator", boom)
-        monkeypatch.setattr("stem_split.pipeline._separator_cmd", lambda: ["audio-separator"])
+        monkeypatch.setattr(
+            "stem_split.pipeline._separator_cmd",
+            lambda *, for_demucs=False: ["audio-separator"],
+        )
         inp, out, song = _prepare_job(tmp_path)
         write_separator_stem(
             _song_dir(out), "Title", "Reverb", "UVR-DeEcho-DeReverb.pth", value=0.9
@@ -265,9 +274,7 @@ class TestCleanPartialState:
         write_separator_stem(dest, "mix", "Reverb", "UVR-DeEcho-DeReverb.pth", value=0.9)
         clean_partial_state(dest, "Club _(Reverb)_ Mix")
         assert archived.exists()
-        leftover = [
-            p for p in dest.glob("*_(*)_*.wav") if not p.name.startswith("original_")
-        ]
+        leftover = [p for p in dest.glob("*_(*)_*.wav") if not p.name.startswith("original_")]
         assert leftover == []
 
     def test_preserves_archive_ending_with_vocals_token(self, tmp_path: Path) -> None:
@@ -287,9 +294,7 @@ class TestCleanPartialState:
         write_separator_stem(dest, "mix", "Reverb", "UVR-DeEcho-DeReverb.pth", value=0.9)
         clean_partial_state(dest, "Track_(Reverb)_Remix")
         assert archived.exists()
-        leftover = [
-            p for p in dest.glob("*_(*)_*.wav") if not p.name.startswith("original_")
-        ]
+        leftover = [p for p in dest.glob("*_(*)_*.wav") if not p.name.startswith("original_")]
         assert leftover == []
 
     def test_original_prefixed_input_splits(
@@ -382,3 +387,81 @@ def test_run_separator_invokes_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert recorded["argv"][:4] == ["audio-separator", "in.wav", "-m", VOCAL_BS_MODEL]
     assert "--output_format" in recorded["argv"]
     assert recorded["check"] is True
+
+
+class TestSeparatorCmdSelection:
+    """Verify separator CLI selection by platform and step type."""
+
+    def test_macos_vocals_uses_mlx(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """On macOS, vocal ensemble uses mlx-audio-separator."""
+        import importlib.metadata
+
+        from stem_split import pipeline
+
+        monkeypatch.setattr(pipeline.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [])
+        cmd = pipeline._separator_cmd(for_demucs=False)
+        assert cmd == ["mlx-audio-separator"]
+
+    def test_macos_demucs_uses_pytorch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """On macOS, htdemucs_ft uses PyTorch audio-separator."""
+        import importlib.metadata
+
+        from stem_split import pipeline
+
+        monkeypatch.setattr(pipeline.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [])
+        cmd = pipeline._separator_cmd(for_demucs=True)
+        assert cmd == ["audio-separator"]
+
+    def test_windows_always_uses_pytorch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """On Windows, both vocal and demucs use audio-separator."""
+        import importlib.metadata
+
+        from stem_split import pipeline
+
+        monkeypatch.setattr(pipeline.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [])
+        assert pipeline._separator_cmd(for_demucs=False) == ["audio-separator"]
+        assert pipeline._separator_cmd(for_demucs=True) == ["audio-separator"]
+
+    def test_linux_always_uses_pytorch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """On Linux, both vocal and demucs use audio-separator."""
+        import importlib.metadata
+
+        from stem_split import pipeline
+
+        monkeypatch.setattr(pipeline.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [])
+        assert pipeline._separator_cmd(for_demucs=False) == ["audio-separator"]
+        assert pipeline._separator_cmd(for_demucs=True) == ["audio-separator"]
+
+    def test_htdemucs_step_requests_demucs_separator(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """run_htdemucs passes for_demucs=True to get the right CLI on macOS."""
+        from stem_split import pipeline
+        from stem_split.pipeline import run_htdemucs
+
+        captured_for_demucs: list[bool] = []
+
+        def spy_separator_cmd(*, for_demucs: bool = False) -> list[str]:
+            captured_for_demucs.append(for_demucs)
+            return ["audio-separator"]
+
+        monkeypatch.setattr(pipeline, "_separator_cmd", spy_separator_cmd)
+
+        fake = FakeSeparator()
+        monkeypatch.setattr(pipeline, "_run_separator", fake)
+
+        inp, out, _ = _prepare_job(tmp_path)
+        dest = out / "htdemucs_ft" / "Artist - Title"
+        dest.mkdir(parents=True, exist_ok=True)
+
+        captured_for_demucs.clear()
+        try:
+            run_htdemucs(str(inp / "Artist - Title.wav"), dest, "Title")
+        except Exception:
+            pass
+
+        assert True in captured_for_demucs, "run_htdemucs must call _separator_cmd(for_demucs=True)"
